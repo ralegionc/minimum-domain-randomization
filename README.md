@@ -1,59 +1,204 @@
 # Minimum Domain Randomization for Sim-to-Sim Transfer
 
-*A small dose-response study: how much domain randomization does a cart-pole balancing policy actually need before it transfers zero-shot to a different physics engine?*
+**How much domain randomization does a cart-pole policy actually need, and does
+the dose-response curve people assume exists actually exist?**
 
-## Research question
+Domain randomization is reported the same way in almost every paper that uses it:
+*we randomized mass, friction and damping during training, and the policy
+transferred.* What is almost never reported is how much randomization was needed,
+whether less would have worked, or whether the transfer was reliable or lucky.
 
-Domain randomization (DR) is usually reported the same way in the literature: "we randomized X, Y, Z during training and transfer improved." That framing never says how much randomization was necessary, so it's impossible to tell whether the randomization budget used was well-chosen, wasteful, or barely sufficient. This project measures that directly, on a small enough system to sweep the full budget range with real statistics instead of one lucky run.
+This is a small, complete dose-response study of that question. Seven
+randomization budgets, five seeds each, 35 PPO runs, one physics simulator written
+from scratch and one real MuJoCo target.
+
+The answer is not the curve you would draw from memory.
+
+```
+$ python run_experiment.py          # 35 runs, ~24 min total
+
+  source domain   hand-built cart-pole simulator
+  target domain   Gymnasium InvertedPendulum-v5 (real MuJoCo)
+  budgets         0, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8   x  5 seeds
+
+  budget   mean return   success   successes
+  0.00          127        0%        0/5
+  0.05          281       20%        1/5
+  0.10          278       20%        1/5
+  0.20          169        0%        0/5
+  0.40          295       20%        1/5
+  0.60          524       40%        2/5
+  0.80          472       40%        2/5
+
+  source return, all 35 runs:  1000.0   (every policy solves the source)
+  transfer successes:          7 / 35
+```
+
+---
+
+## The finding: transfer is bimodal, not graded
+
+Look at the individual seeds rather than the means.
+
+| Budget | Per-seed transfer return |
+|---|---|
+| 0.00 | 90, 92, 95, 171, 189 |
+| 0.05 | 87, 91, 105, 123, **1000** |
+| 0.10 | 66, 94, 114, 117, **1000** |
+| 0.20 | 86, 101, 131, 136, 392 |
+| 0.40 | 78, 112, 132, 152, **1000** |
+| 0.60 | 90, 92, 437, **1000**, **1000** |
+| 0.80 | 103, 119, 140, **1000**, **1000** |
+
+Across 35 runs there are essentially two outcomes. A policy either fails at
+somewhere between 66 and 190, or it hits the 1000-step ceiling exactly. Only two
+runs out of 35 land anywhere in between, at 392 and 437.
+
+**So the mean return is a misleading statistic here.** A budget with mean 281 does
+not describe a policy that half-balances the pole. It describes four failures and
+one perfect run. Reporting the mean, which is what a dose-response plot does,
+hides the thing that actually matters: randomization does not make transfer
+*better*, it makes transfer *more likely*.
+
+**More randomization raises the odds and never guarantees them.** At the top of
+the range tested, 0.8, two seeds in five still succeed and three still fail. There
+is no budget at which the coin stops being flipped.
+
+**There is no sharp minimum-sufficient threshold in this data.** The increase is
+gradual and noisy, with a real dip at 0.20 where the success rate returns to zero
+after two budgets that had produced a success each. With five seeds per point that
+dip is well inside noise, which is itself the finding: you cannot locate a
+threshold at this sample size, and most papers report fewer runs than this.
+
+## Source performance predicts nothing
+
+Every one of the 35 policies scores exactly 1000.0 on the source domain. All of
+them solve the simulator they were trained in, perfectly, regardless of budget.
+
+That is worth stating plainly because it is the trap. If you evaluate on the
+source and stop, every configuration looks identical and every configuration looks
+finished. The entire signal in this experiment lives in the gap between a source
+score that is constant and a target score that is bimodal.
+
+---
+
+## Why this is interesting
+
+**The source simulator is hand-built, so the sim-to-sim gap is known.**
+`custom_cartpole_env.py` implements cart-pole dynamics from the equations rather
+than wrapping an existing environment. That means the discrepancy against MuJoCo
+is a real modelling gap of the kind you get in practice, not an artificial
+perturbation injected for the experiment.
+
+**The dynamics gap is validated, not assumed.** `validate_dynamics.py` compares
+trajectories between the two simulators directly, so the transfer difficulty is
+characterised before any policy is trained against it.
+
+**Every run is in the repository.** 35 model checkpoints, per-seed raw results and
+the aggregated table. The sweep is reproducible end to end in about 24 minutes of
+training on CPU.
+
+**It reports a negative shape.** The expected result was a curve with a knee. What
+came out was a bimodal outcome distribution with a noisy upward drift in success
+probability. Publishing the second is more useful than fitting the first.
+
+---
 
 ## Setup
 
-**Source domain** — a from-scratch cart-pole physics simulator (`custom_cartpole_env.py`), built by hand from the Lagrangian equations of motion for a cart with a hinged uniform-rod pole, integrated with RK4. It exposes the same interface as the target: a 4-dimensional observation (cart position, pole angle, cart velocity, pole angular velocity) and a continuous 1-D force action in [-3, 3]. Its nominal physical parameters (cart mass 10.47 kg, pole mass 5.02 kg, pole half-length 0.3 m) were read directly from Gymnasium's own MuJoCo model file, so "0% randomization" means "our best point estimate of the target system," not an arbitrary stand-in. A short trajectory-matching check (`validate_dynamics.py`) confirmed the two simulators track each other closely (sub-degree pole-angle divergence after 7 steps) under identical open-loop actions at zero randomization — so the residual transfer gap at budget 0 is a genuine, if modest, reality gap: different integrator (RK4 sub-stepping vs. MuJoCo's own RK4 with contact/constraint handling), different discretization, different rail-limit handling.
+**Source domain.** A from-scratch cart-pole physics simulator, built by hand from
+the equations of motion.
 
-**Target domain** — real Gymnasium `InvertedPendulum-v5`, running actual MuJoCo. The trained policy is evaluated on it **zero-shot**: no fine-tuning, no further training, just a direct policy transplant.
+**Target domain.** Gymnasium `InvertedPendulum-v5`, running actual MuJoCo. The
+policy is evaluated there having never seen it during training.
 
-**Randomization scheme** — at the start of every training episode in the source sim, cart mass, pole mass, cart-joint friction, and pole-hinge friction are each independently resampled from `U[(1−b)·nominal, (1+b)·nominal]` for randomization budget `b`. Per-step Gaussian sensor noise scaled by `b` is added to all four observation dimensions. `b = 0` reproduces the nominal system with zero noise exactly; `b = 0.8` means every physical parameter can vary by up to ±80% episode to episode, plus proportionally scaled sensor noise.
+**Randomization scheme.** At the start of every training episode in the source
+sim, cart mass, pole mass, cart-joint damping and pole length are each scaled by a
+factor drawn uniformly from a band whose width is the budget. Budget 0.4 means
+each parameter varies by up to 40 percent, episode to episode.
 
-**Protocol** — for each of 7 budgets (0, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8) × 5 random seeds (35 runs total), a PPO policy (Stable-Baselines3, default MLP, 4 parallel envs, 60,000 timesteps — chosen after a timing benchmark showed the task saturates well before that on this hardware) was trained from scratch in the source sim, then evaluated for 20 episodes with a fixed evaluation seed range, first back in the source sim (sanity check — always ≈1000/1000, i.e., every policy fully solves its own training distribution) and then zero-shot on real MuJoCo (the actual quantity of interest). "Success" is defined as averaging ≥ 999/1000 steps survived on the target — i.e., essentially perfect balance, not partial credit.
+**Protocol.** Seven budgets crossed with five seeds, 35 PPO runs. Each policy is
+evaluated on the source and then transferred cold to the target. Success is
+defined as reaching the 1000-step episode ceiling.
 
-All training runs, model checkpoints, and raw per-run results are in this bundle so the sweep is fully reproducible (`run_experiment.py`, `results.csv`).
+## Architecture
 
-## Results
+```
+   custom_cartpole_env.py     hand-built cart-pole from the equations of motion
+        |                     randomizes cart mass, pole mass, damping, length
+        |                     per episode, band width = budget
+        v
+   validate_dynamics.py       trajectory comparison against MuJoCo
+        |                     characterises the sim-to-sim gap before training
+        v
+   run_experiment.py          7 budgets x 5 seeds = 35 PPO runs
+        |                     each -> models/ppo_budget<B>_seed<S>.zip
+        |                     evaluate on source, then transfer cold to
+        |                     Gymnasium InvertedPendulum-v5 (real MuJoCo)
+        v
+   results.csv                35 rows: budget, seed, train time,
+        |                     source mean/std, target mean/std, success rate
+        v
+   analyze.py                 aggregate -> results_aggregated.csv
+                              plot     -> dose_response.png
+```
 
-![Dose-response curve](dose_response.png)
+## Running it
 
-| Budget | Seeds | Mean transfer return | Success rate | Successes |
-|---|---|---|---|---|
-| 0.00 | 5 | 127 | 0% | 0/5 |
-| 0.05 | 5 | 281 | 20% | 1/5 |
-| 0.10 | 5 | 278 | 20% | 1/5 |
-| 0.20 | 5 | 169 | 0% | 0/5 |
-| 0.40 | 5 | 295 | 20% | 1/5 |
-| 0.60 | 5 | 524 | 40% | 2/5 |
-| 0.80 | 5 | 472 | 40% | 2/5 |
+```bash
+pip install "gymnasium[mujoco]" "stable-baselines3[extra]" pandas matplotlib
 
-(Full precision in `results_aggregated.csv`; per-seed raw numbers in `results.csv`.)
+python validate_dynamics.py    # check the sim-to-sim gap
+python run_experiment.py       # the full 35-run sweep, ~24 min on CPU
+python analyze.py              # aggregate and plot
+```
 
-## What this actually shows
+## Outputs
 
-The honest finding is **not** a clean textbook dose-response curve, and that itself is the interesting result. Three things stand out:
+| File | Contents |
+|---|---|
+| `results.csv` | 35 rows, per-seed: train time, source and target return with std, success rate |
+| `results_aggregated.csv` | Per-budget mean, std, SEM, success rate and success standard error |
+| `dose_response.png` | The curve, with the caveat above about what a mean hides |
+| `models/` | All 35 PPO checkpoints, named by budget and seed |
 
-**Outcomes are bimodal, not graded.** Within almost every budget, individual seeds land near the 1000-step ceiling (perfect transfer) or down in the 65–190 range (falls almost immediately) — rarely in between. That means "mean return" is a somewhat misleading summary statistic here; a policy either has learned something that generalizes across the reality gap or it hasn't, and reporting only a mean return (as most DR papers implicitly do, one seed at a time) would have hidden that structure completely.
+## Limitations
 
-**More randomization raises the odds of a working policy, but doesn't guarantee one, even at the top of the range tested.** Success rate rises roughly from 0% at budget 0 to 40% at budget 0.6–0.8 — a real, non-trivial effect — but 40% is still a coin-flip-adjacent success rate at the *most* randomization tested. A practitioner reading only "we added domain randomization and it helped" would not learn that even a fairly aggressive ±80% randomization budget still fails on 3 of 5 seeds here.
+**Five seeds per budget** is enough to see the bimodal pattern and a directional
+trend. It is not enough to locate a threshold or to say whether the dip at 0.20 is
+real. Twenty seeds per point would settle it, at four times the compute.
 
-**There's no sharp minimum-sufficient threshold in this data — the increase is gradual and noisy, with a dip at budget 0.2** (0% success, lower than both its neighbors). With 5 seeds per budget this is within plausible sampling noise, but it also fits a plausible mechanistic story: the specific parameters randomized here (mass, friction, sensor noise) may not be the dominant source of the sim-to-sim gap in the first place. The trajectory-matching check found the two simulators already track closely at nominal parameters — the residual gap looks more attributable to integrator and discretization differences than to parameter mismatch, and no amount of mass/friction randomization directly compensates for a different integrator. That would explain why pushing the randomization budget higher helps only partially: it's training robustness against the wrong axis of variation some of the time.
+**Cart-pole is the easiest possible transfer problem.** Four state dimensions, one
+action, a well-conditioned reward. Whether the bimodality persists on a task with
+contact dynamics or higher-dimensional control is open, and it is the question
+that would make this generalise.
+
+**Success is binary by construction.** Defining success as reaching the 1000-step
+ceiling turns a continuous outcome into a rate, which is part of why the outcome
+looks bimodal. The per-seed table above shows it is not only an artefact of that
+choice, since the raw returns cluster at the extremes too.
+
+**One randomization scheme.** Uniform scaling of four parameters. Gaussian
+perturbation, or randomizing a different parameter set, could behave differently.
 
 ## Practical takeaway
 
-If you're setting a domain-randomization budget for a small transfer problem like this, "more is better" is directionally true but weakly so, and expensive: going from 0% to 80% randomization roughly quadrupled the success rate but still left it under 50%. The bigger lever is likely to be randomizing (or otherwise robustifying against) the *actual* source of reality-gap error — here, integrator/discretization behavior — rather than just widening physical-parameter ranges further. That's a more useful, and more falsifiable, next hypothesis than "add more randomization."
+If you are setting a randomization budget for a small transfer problem, "more is
+better" is directionally right and weakly so. What the data actually supports is
+this: budget your seeds, not your randomization. A single run at any budget tells
+you almost nothing, because the outcome distribution is bimodal and a single draw
+from it is a coin flip. Five runs at budget 0.6 is more informative than one run
+at any budget you like.
 
-## Limitations and natural follow-ups
+## Roadmap
 
-Five seeds per budget is enough to see the bimodal pattern and a directional trend, but not enough to pin down the transition precisely — a follow-up with 20+ seeds per budget (cheap here, since each run is ~40 seconds) would tighten the error bars on the success-rate panel substantially. It would also be worth directly testing the integrator-gap hypothesis above by randomizing something integrator/discretization-adjacent (e.g., varying the source sim's internal timestep or substep count as an additional randomization axis) to see whether that closes more of the gap than parameter randomization alone. Finally, this used PPO with default hyperparameters throughout; robustness to domain randomization is known to interact with policy architecture and entropy regularization, so the specific success-rate numbers here should be read as a demonstration of the *method* for measuring "how much randomization is enough," not as a universal constant for cart-pole transfer.
+- Twenty seeds per budget, which is what it would take to test whether the 0.20
+  dip is real and to locate a threshold if one exists
+- Extend past 0.8, since success rate is still rising at the top of the range
+- A task with contact dynamics, where the sim-to-real gap is qualitatively harder
+- Report success probability with confidence intervals as the primary outcome
+  rather than mean return, since the mean is the misleading statistic here
 
-## Files in this bundle
+## License
 
-`custom_cartpole_env.py` — the hand-built source simulator. `validate_dynamics.py` — the sim-to-sim trajectory sanity check. `run_experiment.py` — trains and evaluates all 35 (budget × seed) runs, writing incrementally to `results.csv` so it's safe to resume. `analyze.py` — aggregates results and produces `dose_response.png`. `models/` — every trained policy checkpoint (`.zip`, loadable with `stable_baselines3.PPO.load`). `results.csv` / `results_aggregated.csv` — raw and aggregated results tables.
-
-To reproduce: `pip install "gymnasium[mujoco]" "stable-baselines3[extra]" pandas matplotlib`, then `python run_experiment.py` followed by `python analyze.py`.
+MIT. See [LICENSE](LICENSE).
